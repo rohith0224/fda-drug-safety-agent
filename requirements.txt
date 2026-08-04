@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+httpx
+mcp==1.28.1
+groq
+pydantic
+python-dotenv
