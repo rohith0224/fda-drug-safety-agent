@@ -2,7 +2,7 @@
 mcp_server.py — FDA Drug Safety Intelligence Agent
 ====================================================
 HTTP/SSE MCP server — designed for Cloud Run from day one.
-Exposes four FDA tools Claude can call mid-conversation.
+Exposes five FDA tools Claude can call mid-conversation.
 Listens on PORT env var (default 8080) for GCP compatibility.
 """
 
@@ -21,7 +21,8 @@ from fda_client import (
     get_drug_safety_profile,
     get_recent_adverse_events,
     compare_drugs,
-    detect_safety_signal
+    detect_safety_signal,
+    get_patient_drug_risk
 )
 
 # ─────────────────────────────────────────────
@@ -127,6 +128,33 @@ async def list_tools() -> list[types.Tool]:
                 },
                 "required": ["drug_name", "reaction"]
             }
+        ),
+        types.Tool(
+            name="get_patient_drug_risk",
+            description=(
+                "Assess personalized drug risk for a specific patient by combining "
+                "their clinical profile from FHIR R4 (conditions, medications, "
+                "allergies) with live FDA adverse event data. "
+                "Returns risk level (LOW/MODERATE/HIGH), flagged condition-reaction "
+                "overlaps, and reasoning grounded in both data sources. "
+                "Use when asked about a specific patient's risk for a drug, "
+                "whether a drug is appropriate given a patient's conditions, "
+                "or for personalized drug safety assessment."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "patient_id": {
+                        "type": "string",
+                        "description": "FHIR patient ID e.g. 137202485"
+                    },
+                    "drug_name": {
+                        "type": "string",
+                        "description": "Drug name to assess risk for e.g. ozempic, ibuprofen"
+                    }
+                },
+                "required": ["patient_id", "drug_name"]
+            }
         )
     ]
 
@@ -211,6 +239,25 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
                 "reason": result.reason
             }
 
+        elif name == "get_patient_drug_risk":
+            result = await get_patient_drug_risk(
+                arguments["patient_id"],
+                arguments["drug_name"]
+            )
+            output = {
+                "patient_id": result.patient_id,
+                "drug": result.drug_name,
+                "risk_level": result.risk_level,
+                "patient_conditions": result.patient_profile.conditions,
+                "current_medications": result.patient_profile.current_medications,
+                "allergies": result.patient_profile.allergies,
+                "flagged_risks": result.flagged_risks,
+                "reasoning": result.reasoning,
+                "fda_total_reports": result.drug_safety_profile.total_reports,
+                "fda_serious_ratio": f"{result.drug_safety_profile.serious_ratio:.1%}",
+                "data_sources": result.data_sources
+            }
+
         else:
             output = {"error": f"Unknown tool: {name}"}
 
@@ -265,7 +312,8 @@ async def health():
             "get_drug_safety_profile",
             "get_recent_adverse_events",
             "compare_drugs",
-            "detect_safety_signal"
+            "detect_safety_signal",
+            "get_patient_drug_risk"
         ]
     }
 
@@ -275,17 +323,15 @@ async def health():
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
     mode = os.getenv("MCP_MODE", "stdio")
-    
+
     if mode == "http":
-        # HTTP mode for Cloud Run
         port = int(os.getenv("PORT", 8080))
         sys.stderr.write(f"Starting in HTTP mode on port {port}\n")
         uvicorn.run(app, host="0.0.0.0", port=port)
     else:
-        # stdio mode for Claude Desktop
         sys.stderr.write("Starting in stdio mode for Claude Desktop\n")
         from mcp.server.stdio import stdio_server
-        
+
         async def run_stdio():
             async with stdio_server() as (read_stream, write_stream):
                 await mcp.run(
@@ -293,5 +339,5 @@ if __name__ == "__main__":
                     write_stream,
                     mcp.create_initialization_options()
                 )
-        
+
         asyncio.run(run_stdio())

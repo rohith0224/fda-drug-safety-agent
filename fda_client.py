@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 from dotenv import load_dotenv
+import asyncio
 
 load_dotenv()
 
@@ -67,7 +68,26 @@ class SafetySignal:
     count: int
     signal_detected: bool
     reason: str
+@dataclass
+class PatientProfile:
+    patient_id: str
+    birth_date: Optional[str]
+    sex: Optional[str]
+    conditions: list[str]
+    current_medications: list[str]
+    allergies: list[str]
 
+
+@dataclass
+class PatientDrugRisk:
+    patient_id: str
+    drug_name: str
+    patient_profile: PatientProfile
+    drug_safety_profile: DrugSafetyProfile
+    flagged_risks: list[str]
+    risk_level: str
+    reasoning: str
+    data_sources: list[str]
 
 # ─────────────────────────────────────────────
 # API HELPER
@@ -272,4 +292,218 @@ async def detect_safety_signal(
             if signal else
             f"{count:,} reports found — below threshold of {threshold}"
         )
+    )
+async def get_patient_profile(patient_id: str) -> PatientProfile:
+    """
+    Fetches patient clinical data from HAPI FHIR R4 public server.
+    Pulls demographics, conditions, medications, and allergies.
+    Uses synthetic patient data — no real PHI involved.
+    """
+    FHIR_BASE = "https://hapi.fhir.org/baseR4"
+    headers = {"Accept": "application/fhir+json"}
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+
+        # Demographics
+        patient_resp = await client.get(
+            f"{FHIR_BASE}/Patient/{patient_id}",
+            headers=headers
+        )
+        patient_data = patient_resp.json()
+        birth_date = patient_data.get("birthDate", "Unknown")
+        sex = patient_data.get("gender", "Unknown")
+
+        # Conditions
+        conditions_resp = await client.get(
+            f"{FHIR_BASE}/Condition",
+            params={"patient": patient_id, "_count": 50},
+            headers=headers
+        )
+        conditions_data = conditions_resp.json()
+        seen_conditions = set()
+        conditions = []
+        for entry in conditions_data.get("entry", []):
+            resource = entry.get("resource", {})
+            code = resource.get("code", {})
+            text = code.get("text", "")
+            if not text:
+                codings = code.get("coding", [])
+                text = codings[0].get("display", "") if codings else ""
+            if text and text not in seen_conditions:
+                seen_conditions.add(text)
+                conditions.append(text)
+
+        # Medications
+        meds_resp = await client.get(
+            f"{FHIR_BASE}/MedicationRequest",
+            params={"patient": patient_id, "_count": 50},
+            headers=headers
+        )
+        meds_data = meds_resp.json()
+        seen_meds = set()
+        medications = []
+        for entry in meds_data.get("entry", []):
+            resource = entry.get("resource", {})
+            med = resource.get("medicationCodeableConcept", {})
+            text = med.get("text", "")
+            if not text:
+                codings = med.get("coding", [])
+                text = codings[0].get("display", "") if codings else ""
+            if text and text not in seen_meds:
+                seen_meds.add(text)
+                medications.append(text)
+
+        # Allergies
+        allergies_resp = await client.get(
+            f"{FHIR_BASE}/AllergyIntolerance",
+            params={"patient": patient_id, "_count": 50},
+            headers=headers
+        )
+        allergies_data = allergies_resp.json()
+        allergies = []
+        for entry in allergies_data.get("entry", []):
+            resource = entry.get("resource", {})
+            code = resource.get("code", {})
+            text = code.get("text", "")
+            if not text:
+                codings = code.get("coding", [])
+                text = codings[0].get("display", "") if codings else ""
+            if text:
+                allergies.append(text)
+
+        return PatientProfile(
+            patient_id=patient_id,
+            birth_date=birth_date,
+            sex=sex,
+            conditions=conditions,
+            current_medications=medications,
+            allergies=allergies
+        )
+
+
+async def get_patient_drug_risk(
+    patient_id: str,
+    drug_name: str
+) -> PatientDrugRisk:
+    """
+    Cross-references patient FHIR clinical profile with FDA adverse
+    event data to assess personalized drug risk.
+
+    Combines two data sources:
+    - FHIR R4 (patient conditions, medications, allergies)
+    - openFDA FAERS (population-level adverse event signals)
+
+    This is what clinical decision support tools actually do —
+    population safety data contextualized for individual patients.
+    """
+
+    # Fetch FHIR and FDA data in parallel — faster than sequential
+    patient_profile, drug_profile = await asyncio.gather(
+        get_patient_profile(patient_id),
+        get_drug_safety_profile(drug_name)
+    )
+
+    # Condition → concerning FDA reaction mapping
+    # Based on known clinical drug-disease interactions
+    CONDITION_REACTION_MAP = {
+        "diabetes": [
+            "BLOOD GLUCOSE INCREASED",
+            "HYPOGLYCAEMIA",
+            "DIABETIC KETOACIDOSIS"
+        ],
+        "hypertension": [
+            "BLOOD PRESSURE INCREASED",
+            "HYPERTENSION",
+            "HYPERTENSIVE CRISIS"
+        ],
+        "heart": [
+            "CARDIAC FAILURE",
+            "MYOCARDIAL INFARCTION",
+            "ATRIAL FIBRILLATION",
+            "CARDIAC ARREST"
+        ],
+        "atrial fibrillation": [
+            "ATRIAL FIBRILLATION",
+            "CARDIAC FAILURE",
+            "TACHYCARDIA"
+        ],
+        "ischemic": [
+            "MYOCARDIAL INFARCTION",
+            "CARDIAC FAILURE",
+            "CARDIAC ARREST"
+        ],
+        "chest pain": [
+            "MYOCARDIAL INFARCTION",
+            "CARDIAC FAILURE",
+            "ANGINA PECTORIS"
+        ],
+        "asthma": [
+            "DYSPNOEA",
+            "BRONCHOSPASM",
+            "WHEEZING"
+        ],
+        "kidney": [
+            "RENAL FAILURE",
+            "CREATININE INCREASED"
+        ],
+        "liver": [
+            "HEPATIC FAILURE",
+            "ALANINE AMINOTRANSFERASE INCREASED"
+        ],
+        "gastric": [
+            "GASTROINTESTINAL HAEMORRHAGE",
+            "PEPTIC ULCER",
+            "IMPAIRED GASTRIC EMPTYING"
+        ]
+    }
+
+    top_reaction_names = {
+        r.reaction.upper()
+        for r in drug_profile.top_reactions
+    }
+
+    flagged_risks = []
+    for condition in patient_profile.conditions:
+        condition_lower = condition.lower()
+        for keyword, reactions in CONDITION_REACTION_MAP.items():
+            if keyword in condition_lower:
+                matching = [
+                    r for r in reactions
+                    if r in top_reaction_names
+                ]
+                if matching:
+                    flagged_risks.append(
+                        f"{condition} + {drug_name.upper()}: "
+                        f"monitor for {', '.join(matching)}"
+                    )
+
+    # Deduplicate flags
+    flagged_risks = list(dict.fromkeys(flagged_risks))
+
+    # Risk level
+    if len(flagged_risks) >= 3:
+        risk_level = "HIGH"
+    elif len(flagged_risks) >= 1:
+        risk_level = "MODERATE"
+    else:
+        risk_level = "LOW"
+
+    reasoning = (
+        f"Patient {patient_id} has {len(patient_profile.conditions)} "
+        f"active conditions and {len(patient_profile.current_medications)} "
+        f"current medications. Cross-referencing against "
+        f"{drug_name.upper()} FDA adverse event profile "
+        f"({drug_profile.total_reports:,} total reports) identified "
+        f"{len(flagged_risks)} condition-reaction overlap(s)."
+    )
+
+    return PatientDrugRisk(
+        patient_id=patient_id,
+        drug_name=drug_name.upper(),
+        patient_profile=patient_profile,
+        drug_safety_profile=drug_profile,
+        flagged_risks=flagged_risks,
+        risk_level=risk_level,
+        reasoning=reasoning,
+        data_sources=["FHIR R4 (HAPI public server)", "FDA FAERS (live)"]
     )
